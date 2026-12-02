@@ -1,0 +1,88 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>EagleGlass Cast</title>
+<!-- Google Cast receiver (CAF v3) set up to play HLS through Shaka Player instead of Google's older
+     built-in HLS player. Shaka repackages MPEG-TS segments (including HEVC video and E-AC-3 audio) into
+     fragmented MP4 on the TV, which the TV's decoder then plays. The page holds no stream links or logins:
+     the sender app passes the link in each LOAD request, and the TV fetches the video straight from the
+     provider. -->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  cast-media-player {
+    --theme-hue: 215;
+    --progress-color: #1f6feb;
+    --splash-image: none;
+    --logo-image: none;
+  }
+  #msg {
+    position: absolute; left: 4%; bottom: 6%; z-index: 10;
+    font: 600 28px/1.3 sans-serif; color: #fff; background: rgba(11, 22, 48, .85);
+    padding: 12px 20px; border-radius: 12px; display: none;
+  }
+</style>
+</head>
+<body>
+<cast-media-player></cast-media-player>
+<div id="msg"></div>
+<script>
+  const ctx = cast.framework.CastReceiverContext.getInstance();
+  const pm = ctx.getPlayerManager();
+  const msgs = cast.framework.messages;
+  const msg = document.getElementById('msg');
+  let hide = 0;
+
+  function say(text, ms) {
+    msg.textContent = text;
+    msg.style.display = 'block';
+    clearTimeout(hide);
+    hide = setTimeout(() => { msg.style.display = 'none'; }, ms || 6000);
+  }
+
+  // Tell the player the segments are MPEG-TS so Shaka transmuxes them.
+  pm.setMessageInterceptor(msgs.MessageType.LOAD, (req) => {
+    if (req.media) {
+      req.media.hlsSegmentFormat = msgs.HlsSegmentFormat.TS;
+      req.media.hlsVideoSegmentFormat = msgs.HlsVideoSegmentFormat.MPEG2_TS;
+    }
+    msg.style.display = 'none';
+    return req;
+  });
+
+  // Errors on screen (code only, never the link) so a failed cast says why.
+  pm.addEventListener(cast.framework.events.EventType.ERROR, (e) => {
+    const d = e.detailedErrorCode != null ? e.detailedErrorCode : '';
+    say('Playback error ' + d + (e.reason ? ' (' + e.reason + ')' : ''), 10000);
+  });
+
+  const opts = new cast.framework.CastReceiverOptions();
+  opts.useShakaForHls = true;
+  opts.shakaVersion = '4.16.4';
+  opts.disableIdleTimeout = false;
+  opts.maxInactivity = 3600;
+
+  // Live IPTV: a bit more buffer and patient retries, so a slow segment doesn't stall the picture.
+  const pc = new cast.framework.PlaybackConfig();
+  pc.autoResumeDuration = 5;
+  pc.autoResumeNumberOfSegments = 2;
+  pc.segmentRequestHandler = (r) => { r.withCredentials = false; };
+  pc.manifestRequestHandler = (r) => { r.withCredentials = false; };
+  pc.licenseRequestHandler = (r) => { r.withCredentials = false; };
+  pc.shakaConfig = {
+    streaming: {
+      bufferingGoal: 20,
+      rebufferingGoal: 4,
+      retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 1.5, timeout: 15000 },
+    },
+    manifest: {
+      retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 1.5, timeout: 15000 },
+    },
+  };
+  opts.playbackConfig = pc;
+
+  ctx.start(opts);
+</script>
+</body>
+</html>
