@@ -51,13 +51,35 @@
     return req;
   });
 
+  // Diagnostics channel: senders listening on this namespace get error and state details.
+  // Links are stripped before anything is sent or shown.
+  const DBG = 'urn:x-cast:eg.debug';
+  function clean(v) {
+    let s;
+    try { s = JSON.stringify(v, (k, x) => (x instanceof Uint8Array || x instanceof ArrayBuffer) ? '[bytes]' : x); }
+    catch (err) { s = String(v); }
+    return (s || '').replace(/https?:\/\/[^\s"']+/g, '<link>').slice(0, 1500);
+  }
+  function dbg(kind, data) {
+    try { ctx.sendCustomMessage(DBG, undefined, { kind: kind, t: Date.now(), data: clean(data) }); } catch (err) {}
+  }
+
   // Errors on screen (code only, never the link) so a failed cast says why.
   pm.addEventListener(cast.framework.events.EventType.ERROR, (e) => {
     const d = e.detailedErrorCode != null ? e.detailedErrorCode : '';
+    dbg('error', { code: e.detailedErrorCode, reason: e.reason, severity: e.severity,
+                   error: e.error, state: pm.getPlayerState(), pos: pm.getCurrentTimeSec() });
     say('Playback error ' + d + (e.reason ? ' (' + e.reason + ')' : ''), 10000);
+  });
+  [cast.framework.events.EventType.BUFFERING, cast.framework.events.EventType.MEDIA_FINISHED,
+   cast.framework.events.EventType.PLAYER_LOAD_COMPLETE].forEach((t) => {
+    pm.addEventListener(t, (e) => dbg('event', { type: t, isBuffering: e.isBuffering,
+      endedReason: e.endedReason, pos: pm.getCurrentTimeSec(),
+      range: pm.getLiveSeekableRange && pm.getLiveSeekableRange() }));
   });
 
   const opts = new cast.framework.CastReceiverOptions();
+  opts.customNamespaces = { [DBG]: cast.framework.system.MessageType.JSON };
   opts.useShakaForHls = true;
   opts.shakaVersion = '4.16.4';
   opts.disableIdleTimeout = false;
