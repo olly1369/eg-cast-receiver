@@ -41,12 +41,16 @@
     hide = setTimeout(() => { msg.style.display = 'none'; }, ms || 6000);
   }
 
+  let lastLoad = null;      // last LOAD request, kept so a stuck stream can be reloaded
+  let recovering = false;
+
   // Tell the player the segments are MPEG-TS so Shaka transmuxes them.
   pm.setMessageInterceptor(msgs.MessageType.LOAD, (req) => {
     if (req.media) {
       req.media.hlsSegmentFormat = msgs.HlsSegmentFormat.TS;
       req.media.hlsVideoSegmentFormat = msgs.HlsVideoSegmentFormat.MPEG2_TS;
     }
+    if (!recovering) lastLoad = req;
     msg.style.display = 'none';
     return req;
   });
@@ -64,13 +68,52 @@
     try { ctx.sendCustomMessage(DBG, undefined, { kind: kind, t: Date.now(), data: clean(data) }); } catch (err) {}
   }
 
-  // Errors on screen (code only, never the link) so a failed cast says why.
+  // Errors: always reported on the debug channel, but only shown on screen when playback has
+  // actually stopped. Errors the player recovers from by itself (a dropped segment) stay silent.
+  const S = msgs.PlayerState;
   pm.addEventListener(cast.framework.events.EventType.ERROR, (e) => {
     const d = e.detailedErrorCode != null ? e.detailedErrorCode : '';
     dbg('error', { code: e.detailedErrorCode, reason: e.reason, severity: e.severity,
                    error: e.error, state: pm.getPlayerState(), pos: pm.getCurrentTimeSec() });
-    say('Playback error ' + d + (e.reason ? ' (' + e.reason + ')' : ''), 10000);
+    setTimeout(() => {
+      if (pm.getPlayerState() === S.IDLE && !recovering) {
+        say('Playback error ' + d + (e.reason ? ' (' + e.reason + ')' : ''), 10000);
+      }
+    }, 4000);
   });
+
+  // Stall watchdog for live streams. If the picture hasn't moved for STALL_SEC, jump to the live
+  // edge; if that doesn't free it within RELOAD_SEC more, reload the stream. At most one action
+  // every GAP_SEC, so a dead channel doesn't loop.
+  const STALL_SEC = 12, RELOAD_SEC = 15, GAP_SEC = 20;
+  let lastPos = -1, stuckSince = 0, jumpedAt = 0, lastAction = 0;
+  setInterval(() => {
+    const st = pm.getPlayerState();
+    const now = Date.now() / 1000;
+    if (!lastLoad || st === S.IDLE || st === S.PAUSED || recovering) {
+      stuckSince = 0; lastPos = -1; return;
+    }
+    const pos = pm.getCurrentTimeSec();
+    if (pos > lastPos + 0.5) { lastPos = pos; stuckSince = 0; jumpedAt = 0; return; }
+    if (!stuckSince) { stuckSince = now; return; }
+    const stuck = now - stuckSince;
+    if (now - lastAction < GAP_SEC) return;
+    const range = pm.getLiveSeekableRange && pm.getLiveSeekableRange();
+    if (!jumpedAt && stuck >= STALL_SEC && range && range.end != null && range.end - pos > 3) {
+      jumpedAt = lastAction = now;
+      dbg('recover', { action: 'jump-to-live', pos: pos, range: range, stuck: stuck });
+      pm.seek(Math.max(range.start || 0, range.end - 6));
+    } else if (stuck >= STALL_SEC + (jumpedAt ? RELOAD_SEC : 0)) {
+      lastAction = now; recovering = true;
+      dbg('recover', { action: 'reload', pos: pos, stuck: stuck });
+      say('Reconnecting…', 4000);
+      const req = lastLoad;
+      req.currentTime = null;
+      Promise.resolve(pm.load(req)).catch(() => {}).then(() => {
+        recovering = false; stuckSince = 0; jumpedAt = 0; lastPos = -1;
+      });
+    }
+  }, 2000);
   [cast.framework.events.EventType.BUFFERING, cast.framework.events.EventType.MEDIA_FINISHED,
    cast.framework.events.EventType.PLAYER_LOAD_COMPLETE].forEach((t) => {
     pm.addEventListener(t, (e) => dbg('event', { type: t, isBuffering: e.isBuffering,
@@ -96,7 +139,12 @@
     streaming: {
       bufferingGoal: 20,
       rebufferingGoal: 4,
-      retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 1.5, timeout: 15000 },
+      // A segment that hasn't arrived in 8 s is retried quickly, rather than waiting out long
+      // timeouts; the watchdog takes over if the stream stays stuck.
+      retryParameters: { maxAttempts: 4, baseDelay: 300, backoffFactor: 1.5, timeout: 8000 },
+      stallEnabled: true,
+      stallThreshold: 2,
+      stallSkip: 0.5,
     },
     manifest: {
       retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 1.5, timeout: 15000 },
